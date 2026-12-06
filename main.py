@@ -39,22 +39,17 @@ def get_credentials():
     return client_id, client_secret, admin_password_1, admin_password_2
 
 
-client_id, client_secret, admin_password_1, admin_password_2 = get_credentials()
-
-if not client_id or not client_secret:
-    st.error("Ошибка: Ключи GigaChat не найдены!")
-    st.stop()
-
-
 # ============================================================
 # КЛИЕНТ GIGACHAT (КЭШИРОВАННЫЙ)
 # ============================================================
+# Клиент создаётся при первом вызове, а не при импорте модуля.
+# Благодаря этому "import main" ничего не делает: не читает ключи,
+# не ходит в сеть и не останавливает приложение. Это важно для тестов
+# и для будущего бота в мессенджере, который будет импортировать поиск отсюда.
 @st.cache_resource
 def get_client():
+    _, client_secret, _, _ = get_credentials()
     return GigaChat(credentials=client_secret, verify_ssl_certs=False)
-
-
-client = get_client()
 
 
 def extract_text(response):
@@ -77,8 +72,22 @@ def call_gigachat(system_prompt, user_prompt, temperature=0.3):
         messages=msgs,
         temperature=temperature
     )
-    response = client.chat.create(payload)
+    response = get_client().chat.create(payload)
     return extract_text(response)
+
+
+# ============================================================
+# ВНЕДРЕНИЕ ЗАВИСИМОСТЕЙ
+# ============================================================
+# Функции ниже получают папку с файлами (docs_dir) и функцию вызова модели (llm)
+# через параметры. Значения по умолчанию — «боевые», поэтому приложение
+# вызывает функции как раньше: smart_search(q).
+#
+# Тест же передаёт свои значения явно:
+#     smart_search("найди отчет", docs_dir=tmp_folder, llm=fake_llm)
+# и сразу видно, с какими данными и с какой «моделью» работает функция.
+#
+# llm — любая функция с сигнатурой llm(system_prompt, user_prompt, temperature) -> str.
 
 
 # ============================================================
@@ -117,8 +126,8 @@ def get_word_variants(word):
 # ============================================================
 # ПОИСК ПО КЛЮЧЕВОМУ СЛОВУ (с разделением имени и расширения)
 # ============================================================
-def search_by_keyword(keyword):
-    if not os.path.exists(DOCS_DIR):
+def search_by_keyword(keyword, docs_dir=DOCS_DIR):
+    if not os.path.exists(docs_dir):
         return []
     
     keyword = normalize_text(keyword)
@@ -128,7 +137,7 @@ def search_by_keyword(keyword):
     variants = get_word_variants(keyword)
     matched = []
     
-    for root, dirs, files in os.walk(DOCS_DIR):
+    for root, dirs, files in os.walk(docs_dir):
         for f in files:
             name_no_ext, ext = os.path.splitext(normalize_text(f))
             ext_clean = ext.lstrip('.')
@@ -136,20 +145,20 @@ def search_by_keyword(keyword):
             for variant in variants:
                 # Ищем либо в имени, либо в расширении
                 if variant == ext_clean or variant in name_no_ext:
-                    rel_path = os.path.relpath(os.path.join(root, f), DOCS_DIR)
+                    rel_path = os.path.relpath(os.path.join(root, f), docs_dir)
                     if rel_path not in matched:
                         matched.append(rel_path)
                     break
     return matched
 
 
-def get_all_files_recursive():
-    if not os.path.exists(DOCS_DIR):
+def get_all_files_recursive(docs_dir=DOCS_DIR):
+    if not os.path.exists(docs_dir):
         return []
     result = []
-    for root, dirs, files in os.walk(DOCS_DIR):
+    for root, dirs, files in os.walk(docs_dir):
         for f in files:
-            rel_path = os.path.relpath(os.path.join(root, f), DOCS_DIR)
+            rel_path = os.path.relpath(os.path.join(root, f), docs_dir)
             result.append(rel_path)
     return result
 
@@ -157,7 +166,7 @@ def get_all_files_recursive():
 # ============================================================
 # АНАЛИЗ ЗАПРОСА ИИ (парсер ключевых слов)
 # ============================================================
-def analyze_query_with_ai(query, files_list):
+def analyze_query_with_ai(query, files_list, llm=call_gigachat):
     files_str = "\n".join(["- " + f for f in files_list]) if files_list else "(архив пуст)"
     
     system_prompt = """Ты — парсер поисковых запросов. Верни СТРОГО JSON-массив из 1-3 ключевых слов для поиска.
@@ -179,7 +188,7 @@ def analyze_query_with_ai(query, files_list):
     user_prompt = "Запрос: '" + query + "'\n\nФайлы в архиве:\n" + files_str + "\n\nВерни JSON (1-3 фразы):"
     
     try:
-        response_text = call_gigachat(system_prompt, user_prompt, temperature=0.2)
+        response_text = llm(system_prompt, user_prompt, temperature=0.2)
         
         json_match = re.search(r'\[.*?\]', response_text, re.DOTALL)
         if json_match:
@@ -277,7 +286,7 @@ def filter_files_deterministic(query, files_list):
 # ============================================================
 # ИИ-ФИЛЬТР (FALLBACK для сложных критериев)
 # ============================================================
-def filter_files_with_ai(query, files_list):
+def filter_files_with_ai(query, files_list, llm=call_gigachat):
     """
     ИИ-фильтр как fallback. Используется только если детерминированный не понял запрос.
     """
@@ -318,7 +327,7 @@ def filter_files_with_ai(query, files_list):
     user_prompt = "Критерий: '" + query + "'\n\nФайлы:\n" + files_description + "\nВерни JSON-массив путей:"
     
     try:
-        response_text = call_gigachat(system_prompt, user_prompt, temperature=0.2)
+        response_text = llm(system_prompt, user_prompt, temperature=0.2)
         
         json_match = re.search(r'\[.*?\]', response_text, re.DOTALL)
         if json_match:
@@ -398,8 +407,8 @@ def check_is_general_request(query):
 # ============================================================
 # УМНЫЙ ПОИСК (ГИБРИД: детерминированный + ИИ-fallback)
 # ============================================================
-def smart_search(query):
-    files_list = get_all_files_recursive()
+def smart_search(query, docs_dir=DOCS_DIR, llm=call_gigachat):
+    files_list = get_all_files_recursive(docs_dir)
     
     if not files_list:
         return [], [], "Архив пуст"
@@ -427,14 +436,14 @@ def smart_search(query):
         else:
             # Детерминированный не понял — используем ИИ
             debug_info.append("⚠️ Детерминированный не понял — используем ИИ-фильтр")
-            filtered = filter_files_with_ai(query, files_list)
+            filtered = filter_files_with_ai(query, files_list, llm=llm)
             debug_info.append("🤖 ИИ-фильтр вернул: " + str(len(filtered)) + " файлов")
             if filtered:
                 debug_info.append("   → " + ", ".join(filtered[:5]) + ("..." if len(filtered) > 5 else ""))
             return ["фильтр"], filtered, "\n".join(debug_info)
     
     # 3. Обычный поиск через ИИ-парсер
-    search_phrases = analyze_query_with_ai(query, files_list)
+    search_phrases = analyze_query_with_ai(query, files_list, llm=llm)
     debug_info.append("🤖 ИИ предложил фразы: " + ", ".join(search_phrases))
     
     all_found = []
@@ -442,7 +451,7 @@ def smart_search(query):
         variants = get_word_variants(phrase)
         debug_info.append("🔍 '" + phrase + "' → варианты: " + ", ".join(variants))
         
-        found = search_by_keyword(phrase)
+        found = search_by_keyword(phrase, docs_dir)
         if found:
             debug_info.append("   ✅ Найдено: " + ", ".join(found))
         else:
@@ -463,7 +472,7 @@ def smart_search(query):
             variants = get_word_variants(word)
             debug_info.append("  Fallback: '" + word + "' → варианты: " + ", ".join(variants))
             
-            found = search_by_keyword(word)
+            found = search_by_keyword(word, docs_dir)
             if found:
                 debug_info.append("   ✅ Найдено: " + ", ".join(found))
             
@@ -478,7 +487,7 @@ def smart_search(query):
 # ============================================================
 # ГЕНЕРАЦИЯ ОТВЕТА
 # ============================================================
-def generate_final_answer(query, search_phrases, found_files):
+def generate_final_answer(query, search_phrases, found_files, llm=call_gigachat):
     is_general = (search_phrases == ["все"])
     is_filtered = (search_phrases == ["фильтр"])
     
@@ -511,7 +520,7 @@ def generate_final_answer(query, search_phrases, found_files):
 Если ничего не найдено — скажи об этом вежливо."""
         user_prompt = "Пользователь спросил: '" + query + "'\n\nНичего не нашёл. Вежливо скажи об этом."
     
-    return call_gigachat(system_prompt, user_prompt, temperature=0.5)
+    return llm(system_prompt, user_prompt, temperature=0.5)
 
 
 # ============================================================
@@ -598,6 +607,11 @@ def main():
     st.set_page_config(page_title="ИИ Файловый Менеджер", page_icon="🗂️", layout="wide")
     st.title("🗂️ ИИ-Агент для поиска файлов")
     st.write("Загрузите архив или файлы — я всё найду!")
+
+    client_id, client_secret, admin_password_1, admin_password_2 = get_credentials()
+    if not client_id or not client_secret:
+        st.error("Ошибка: Ключи GigaChat не найдены!")
+        st.stop()
 
     if not os.path.exists(DOCS_DIR):
         os.makedirs(DOCS_DIR)
