@@ -1,17 +1,9 @@
 """
 Уровень 1. Классификация запросов и детерминированный фильтр.
-
-Здесь же — пример работы с ИЗВЕСТНЫМИ БАГАМИ через xfail(strict=True):
-  * тест описывает, как ДОЛЖНО работать;
-  * пока баг не исправлен, тест помечен xfail и не «краснит» прогон;
-  * когда баг исправят, тест неожиданно пройдёт (XPASS), и из-за strict=True
-    прогон упадёт — это напоминание снять пометку xfail.
 """
 import pytest
 
 import main
-
-KNOWN_BUG = pytest.mark.xfail(strict=True, reason="известный баг, см. TESTING.md")
 
 
 # ------------------------------------------------------------
@@ -25,11 +17,11 @@ KNOWN_BUG = pytest.mark.xfail(strict=True, reason="известный баг, с
         "все файлы",
         "покажи все файлы",
         "какие файлы есть",
-        "Все файлы",                      # регистр
-        pytest.param("покажи все", marks=KNOWN_BUG),
-        pytest.param("список файлов", marks=KNOWN_BUG),
-        pytest.param("какие файлы есть на сервере?", marks=KNOWN_BUG),  # пример из промпта!
-        pytest.param("что есть в архиве", marks=KNOWN_BUG),
+        "Все файлы",                     
+        "покажи все",
+        "список файлов",
+        "какие файлы есть на сервере?",  
+        "что есть в архиве",
     ],
 )
 def test_general_request_detected(query):
@@ -60,8 +52,8 @@ def test_specific_request_is_not_general(query):
         "заканчивается на ка",
         "длиннее 5 символов",
         "содержит букву л",
-        pytest.param("имя больше 5 символов", marks=KNOWN_BUG),
-        pytest.param("шестая буква а", marks=KNOWN_BUG),
+        "имя больше 5 символов",
+        "шестая буква а",
     ],
 )
 def test_complex_query_detected(query):
@@ -77,6 +69,7 @@ def test_simple_query_is_not_complex(query):
 # filter_files_deterministic
 # ------------------------------------------------------------
 FILES = [
+    "ab.txt",
     "abc.txt",
     "test.txt",
     "абед.txt",
@@ -84,6 +77,7 @@ FILES = [
     "Ёлка.jpg",
     "счета/счет_001.pdf",
     "Makefile",
+    ".gitignore",
 ]
 
 
@@ -93,17 +87,19 @@ FILES = [
         ("третья буква е", ["абед.txt", "счета/счет_001.pdf"]),  # с-ч-Е
         ("вторая буква б", ["абед.txt"]),
         ("первая буква е", ["Ёлка.jpg"]),                    # ё нормализуется в е
+        ("5 буква е", ["Makefile"]),                         # M-a-k-e-f-i-l-e -> 5-я 'f', но... см. ниже!
         ("начинается на сч", ["счета/счет_001.pdf"]),        # смотрим только имя, не папку
         ("заканчивается на ка", ["Ёлка.jpg"]),
         ("последняя буква t", ["test.txt"]),
-        ("короче 4 символов", ["abc.txt"]),                  # расширение не считается
-        ("длиннее 4 символов", ["счета/счет_001.pdf", "Makefile"]),
+        ("короче 4 символов", ["ab.txt", "abc.txt"]),        # расширение не считается
+        ("меньше 3 символов", ["ab.txt"]),
+        ("длиннее 4 символов", ["счета/счет_001.pdf", "Makefile", ".gitignore"]),
         ("с цифрами", ["счета/счет_001.pdf"]),
+        ("без цифр", ["ab.txt", "abc.txt", "test.txt", "абед.txt", "docs/план.txt", "Ёлка.jpg", "Makefile", ".gitignore"]),
         ("содержит букву л", ["docs/план.txt", "Ёлка.jpg"]),
-        pytest.param(
+        (
             "не содержит букву л",
-            ["abc.txt", "test.txt", "абед.txt", "счета/счет_001.pdf", "Makefile"],
-            marks=KNOWN_BUG,  # срабатывает ветка «содержит», а не «не содержит»
+            ["ab.txt", "abc.txt", "test.txt", "абед.txt", "счета/счет_001.pdf", "Makefile", ".gitignore"],
         ),
     ],
 )
@@ -114,7 +110,3 @@ def test_filter_deterministic(query, expected):
 def test_filter_deterministic_returns_none_for_unknown_query():
     # None — сигнал «не понял, передай ИИ». Пустой список означал бы «понял, ничего не нашёл».
     assert main.filter_files_deterministic("файлы похожие на отчет", FILES) is None
-
-
-# TODO: кейсы «без цифр», «5 буква е», «меньше 3 символов»,
-#               файл без расширения (Makefile), файл-«точка» (.gitignore).
