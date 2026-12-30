@@ -405,16 +405,16 @@ def smart_search(query, docs_dir=DOCS_DIR, llm=call_gigachat):
 
     debug_info = ["📁 Всего файлов в архиве: " + str(len(files_list))]
 
-    # 1. Проверка на общий запрос
+    # 1) проверка на общий запрос
     if check_is_general_request(query):
         debug_info.append("🌐 Общий запрос — возвращаем ВСЕ файлы")
         return ["все"], files_list, "\n".join(debug_info)
 
-    # 2. Проверка на сложный критерий
+    # 2) проверка на сложный критерий
     if is_complex_query(query):
         debug_info.append("🧠 Сложный критерий — пробуем точный фильтр")
 
-        # Сначала детерминированный (быстро и точно)
+        # сначала детерминированный (быстро и точно)
         filtered = filter_files_deterministic(query, files_list)
 
         if filtered is not None:
