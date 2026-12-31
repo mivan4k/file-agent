@@ -76,6 +76,15 @@ def call_gigachat(system_prompt, user_prompt, temperature=0.3):
 
 
 # ============================================================
+# КЭШИРОВАНИЕ ОТВЕТОВ ИИ ЧЕРЕЗ ХЕШ ЗАПРОСА
+# ============================================================
+@st.cache_data(ttl=86400)  # Кэш на 24 часа
+def get_cached_llm_response(query_hash, system_prompt, user_prompt):
+    """Кэширует ответы ИИ по хешу запроса — экономит токены API."""
+    return call_gigachat(system_prompt, user_prompt, temperature=0.5)
+
+
+# ============================================================
 # НОРМАЛИЗАЦИЯ И ВАРИАНТЫ СЛОВ
 # ============================================================
 KNOWN_EXTENSIONS = {
@@ -99,7 +108,6 @@ def get_word_variants(word):
 
     variants = {word}
 
-    # 1. Отсекаем русские окончания через regex
     stem = re.sub(
         r'(ами|ями|ого|его|ому|ему|ыми|ими|ах|ях|ом|ем|ой|ей|ий|ый|ое|ее|ая|яя|ые|ие|ов|ев|ей|ам|ям|у|ю|а|я|ы|и|е|о|ь)$',
         '', word
@@ -107,7 +115,6 @@ def get_word_variants(word):
     if len(stem) >= 3:
         variants.add(stem)
 
-    # 2. Дополнительно отрезаем 1-3 символа (страховка)
     for i in range(1, 4):
         if len(word) - i >= 3:
             variants.add(word[:-i])
@@ -140,10 +147,13 @@ def reindex_database():
 
 
 # ============================================================
-# ХЕШ-ИНДЕКС ФАЙЛОВ (для поиска дубликатов)
+# ХЕШ-ИНДЕКС ФАЙЛОВ (для поиска дубликатов и быстрого поиска)
 # ============================================================
 class FileHashIndex:
-    """Хеш-индекс для быстрого поиска файлов и дубликатов."""
+    """
+    Хеш-индекс для быстрого поиска файлов.
+    Использует хеш-таблицы (словари Python) для O(1) доступа.
+    """
     
     def __init__(self):
         self._ext_index = defaultdict(list)
@@ -171,6 +181,15 @@ class FileHashIndex:
     def find_duplicates(self, path: str, content: bytes) -> list:
         content_hash = hashlib.md5(content).hexdigest()
         return [p for p in self._content_hash_index.get(content_hash, []) if p != path]
+    
+    def get_stats(self) -> dict:
+        """Статистика хеш-индекса."""
+        return {
+            'extensions': len(self._ext_index),
+            'unique_names': len(self._name_index),
+            'content_hashes': len(self._content_hash_index),
+            'total_files': sum(len(v) for v in self._ext_index.values())
+        }
 
 
 @st.cache_data(ttl=3600)
@@ -195,7 +214,7 @@ def build_file_index(docs_dir=DOCS_DIR) -> FileHashIndex:
 
 
 def find_duplicate_files(docs_dir=DOCS_DIR) -> list:
-    """Найти дубликаты файлов в архиве через хеширование содержимого."""
+    """Найти дубликаты файлов через MD5-хеширование содержимого."""
     index = build_file_index(docs_dir)
     duplicates = []
     
@@ -228,7 +247,6 @@ def search_by_keyword(keyword, docs_dir=DOCS_DIR, file_index=None):
     if len(keyword) < 2:
         return []
 
-    # Если есть хеш-индекс — используем его для быстрого поиска
     if file_index is not None:
         exact_matches = file_index.find_by_name(keyword)
         if exact_matches:
@@ -238,7 +256,6 @@ def search_by_keyword(keyword, docs_dir=DOCS_DIR, file_index=None):
         if ext_matches:
             return ext_matches
 
-    # Fallback: обычный поиск по подстроке
     variants = get_word_variants(keyword)
     matched = []
 
@@ -269,7 +286,7 @@ def get_all_files_recursive(docs_dir=DOCS_DIR):
 
 
 # ============================================================
-# АНАЛИЗ ЗАПРОСА ИИ (парсер ключевых слов + расширение)
+# АНАЛИЗ ЗАПРОСА ИИ
 # ============================================================
 def analyze_query_with_ai(query, files_list, llm=call_gigachat):
     files_str = "\n".join(["- " + f for f in files_list]) if files_list else "(архив пуст)"
@@ -305,7 +322,6 @@ def analyze_query_with_ai(query, files_list, llm=call_gigachat):
             keywords = result.get('keywords', [])
             extension = result.get('extension')
             
-            # Возвращаем ключевые слова + расширение как последний элемент
             cleaned_keywords = [
                 normalize_text(k) for k in keywords
                 if isinstance(k, str) and len(normalize_text(k)) >= 2
@@ -319,7 +335,6 @@ def analyze_query_with_ai(query, files_list, llm=call_gigachat):
     except Exception as e:
         print("⚠️ Ошибка парсинга JSON: " + str(e))
 
-    # Fallback
     stop_words = {"привет", "помоги", "найди", "найти", "покажи", "мне", "я", "хочу", "чтобы", "ты", "есть", "какие",
                   "все", "и", "а", "но", "в", "на", "по"}
     query_clean = re.sub(r'[^\w\s\-_а-яё]', ' ', normalize_text(query))
@@ -328,7 +343,7 @@ def analyze_query_with_ai(query, files_list, llm=call_gigachat):
 
 
 # ============================================================
-# ДЕТЕРМИНИРОВАННЫЙ ФИЛЬТР (regex, без ИИ)
+# ДЕТЕРМИНИРОВАННЫЙ ФИЛЬТР (regex)
 # ============================================================
 def filter_files_deterministic(query, files_list):
     """Точный фильтр через регулярные выражения."""
@@ -404,7 +419,7 @@ def filter_files_deterministic(query, files_list):
 
 
 # ============================================================
-# ИИ-ФИЛЬТР (FALLBACK для сложных критериев)
+# ИИ-ФИЛЬТР (FALLBACK)
 # ============================================================
 def filter_files_with_ai(query, files_list, llm=call_gigachat):
     """ИИ-фильтр как fallback."""
@@ -515,7 +530,6 @@ def check_is_general_request(query):
 # УМНЫЙ ПОИСК (с БД и хеш-индексом)
 # ============================================================
 def smart_search(query, db=None, docs_dir=DOCS_DIR, llm=call_gigachat):
-    # Получаем список файлов из БД (если доступна) или fallback
     if db is not None:
         files_list = [f['path'] for f in db.get_all_files()]
     else:
@@ -526,12 +540,10 @@ def smart_search(query, db=None, docs_dir=DOCS_DIR, llm=call_gigachat):
 
     debug_info = ["📁 Всего файлов в архиве: " + str(len(files_list))]
 
-    # 1) проверка на общий запрос
     if check_is_general_request(query):
         debug_info.append("🌐 Общий запрос — возвращаем ВСЕ файлы")
         return ["все"], files_list, "\n".join(debug_info)
 
-    # 2) проверка на сложный критерий
     if is_complex_query(query):
         debug_info.append("🧠 Сложный критерий — пробуем точный фильтр")
 
@@ -550,11 +562,9 @@ def smart_search(query, db=None, docs_dir=DOCS_DIR, llm=call_gigachat):
                 debug_info.append("   → " + ", ".join(filtered[:5]) + ("..." if len(filtered) > 5 else ""))
             return ["фильтр"], filtered, "\n".join(debug_info)
 
-    # 3. Обычный поиск через ИИ-парсер
     search_phrases = analyze_query_with_ai(query, files_list, llm=llm)
     debug_info.append("🤖 ИИ предложил фразы: " + ", ".join(search_phrases))
 
-    # Разделяем ключевые слова и расширение
     keywords = []
     extension = None
     
@@ -570,7 +580,6 @@ def smart_search(query, db=None, docs_dir=DOCS_DIR, llm=call_gigachat):
 
     all_found = []
     
-    # Поиск через БД (если доступна)
     if db is not None and keywords:
         try:
             results = db.search_by_keywords(keywords, extension=extension)
@@ -578,10 +587,8 @@ def smart_search(query, db=None, docs_dir=DOCS_DIR, llm=call_gigachat):
             debug_info.append(f"✅ БД нашла: {len(all_found)} файлов")
         except Exception as e:
             debug_info.append(f"⚠️ Ошибка БД: {e}")
-            # Fallback на обычный поиск
             all_found = []
     
-    # Fallback: обычный поиск по ключевым словам
     if not all_found and keywords:
         file_index = build_file_index(docs_dir)
         for phrase in keywords:
@@ -598,7 +605,6 @@ def smart_search(query, db=None, docs_dir=DOCS_DIR, llm=call_gigachat):
                 if f not in all_found:
                     all_found.append(f)
     
-    # Поиск только по расширению
     if not all_found and extension and db is not None:
         try:
             results = db.search_by_extension(extension)
@@ -607,7 +613,6 @@ def smart_search(query, db=None, docs_dir=DOCS_DIR, llm=call_gigachat):
         except Exception as e:
             debug_info.append(f"⚠️ Ошибка БД: {e}")
 
-    # 4. Fallback-поиск
     if not all_found:
         debug_info.append("⚠️ Ничего не нашли, делаем fallback-поиск...")
         stop_words = {"привет", "помоги", "найди", "найти", "покажи", "мне", "я", "хочу", "чтобы", "ты", "есть",
@@ -633,7 +638,7 @@ def smart_search(query, db=None, docs_dir=DOCS_DIR, llm=call_gigachat):
 
 
 # ============================================================
-# ГЕНЕРАЦИЯ ОТВЕТА
+# ГЕНЕРАЦИЯ ОТВЕТА (с кэшированием через хеш)
 # ============================================================
 def generate_final_answer(query, search_phrases, found_files, llm=call_gigachat):
     is_general = (search_phrases == ["все"])
@@ -671,7 +676,10 @@ def generate_final_answer(query, search_phrases, found_files, llm=call_gigachat)
 Если ничего не найдено — скажи об этом вежливо."""
         user_prompt = "Пользователь спросил: '" + query + "'\n\nНичего не нашёл. Вежливо скажи об этом."
 
-    return llm(system_prompt, user_prompt, temperature=0.5)
+    # Хешируем запрос для кэширования ответа ИИ
+    query_hash = hashlib.md5(f"{query}:{search_phrases}:{len(found_files)}".encode()).hexdigest()
+    
+    return get_cached_llm_response(query_hash, system_prompt, user_prompt)
 
 
 # ============================================================
@@ -725,7 +733,6 @@ def extract_archive(filepath, extract_dir, depth=0):
                 st.sidebar.warning("⚠️ Для 7Z нужна библиотека py7zr")
                 return 0
 
-        # Рекурсивная распаковка вложенных архивов
         if extracted_count > 0:
             for item in os.listdir(extract_dir):
                 item_path = os.path.join(extract_dir, item)
@@ -775,7 +782,7 @@ def main():
     if not os.path.exists(DOCS_DIR):
         os.makedirs(DOCS_DIR)
 
-    # Инициализация БД при запуске
+    # Инициализация БД
     try:
         db = get_database()
         st.sidebar.success("✅ База данных инициализирована")
@@ -843,12 +850,10 @@ def main():
                     st.sidebar.success("✅ " + filename + " (" + size_str + ")")
                     files_changed = True
 
-        # Переиндексация БД если файлы изменились
         if files_changed and db is not None:
             db = reindex_database()
             st.sidebar.info("🔄 База данных обновлена")
 
-        # Список файлов в архиве
         if db is not None:
             all_files_recursive = [f['path'] for f in db.get_all_files()]
         else:
@@ -856,7 +861,7 @@ def main():
 
         if all_files_recursive:
             st.sidebar.markdown("**📁 В архиве (" + str(len(all_files_recursive)) + " файлов):**")
-            for fname in all_files_recursive[:20]:  # Показываем первые 20
+            for fname in all_files_recursive[:20]:
                 full_path = os.path.join(DOCS_DIR, fname)
                 fsize = os.path.getsize(full_path) if os.path.exists(full_path) else 0
                 size_str = str(fsize) + " байт" if fsize > 0 else "пустой"
@@ -874,11 +879,24 @@ def main():
                 st.sidebar.warning(f"Найдено {len(dups)} групп дубликатов")
                 for dup in dups[:5]:
                     st.sidebar.text(f"  Файл: {dup['file']}")
-                    st.sidebar.text(f"  Хеш: {dup['hash'][:8]}...")
+                    st.sidebar.text(f"  Хеш MD5: {dup['hash'][:16]}...")
                     for d in dup['duplicates']:
                         st.sidebar.text(f"    → {d}")
             else:
                 st.sidebar.success("Дубликатов не найдено")
+
+        # Кнопка статистики хеш-индекса
+        if st.sidebar.button("📊 Статистика индекса"):
+            index = build_file_index()
+            stats = index.get_stats()
+            st.sidebar.info(f"""
+**📊 Хеш-индекс файлов:**
+
+- Уникальных расширений: {stats['extensions']}
+- Уникальных имён: {stats['unique_names']}
+- Уникальных хешей содержимого: {stats['content_hashes']}
+- Всего файлов: {stats['total_files']}
+            """)
 
         if st.sidebar.button("🗑️ Очистить архив"):
             for root, dirs, files in os.walk(DOCS_DIR, topdown=False):
@@ -891,7 +909,6 @@ def main():
                         pass
             st.sidebar.success("Архив очищен!")
             
-            # Переиндексация БД после очистки
             if db is not None:
                 db = reindex_database()
             
