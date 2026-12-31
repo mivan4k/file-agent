@@ -3,12 +3,15 @@ import re
 import json
 import zipfile
 import tarfile
+import hashlib
+from collections import defaultdict
 import streamlit as st
 from dotenv import load_dotenv
 from gigachat import GigaChat
 from gigachat.models import ChatCompletionRequest, ChatMessage
 
 DOCS_DIR = "my_documents"
+DB_PATH = "files_index.db"
 
 
 # ============================================================
@@ -86,9 +89,7 @@ def normalize_text(text):
 
 
 def get_word_variants(word):
-    """
-    Умная нормализация: regex русских окончаний + отрезание символов.
-    """
+    """Умная нормализация: regex русских окончаний + отрезание символов."""
     word = normalize_text(word)
     if len(word) < 2:
         return [word] if word else []
@@ -115,9 +116,111 @@ def get_word_variants(word):
 
 
 # ============================================================
-# ПОИСК ПО КЛЮЧЕВОМУ СЛОВУ (с разделением имени и расширения)
+# БАЗА ДАННЫХ (SQLite + FTS5)
 # ============================================================
-def search_by_keyword(keyword, docs_dir=DOCS_DIR):
+@st.cache_resource
+def get_database():
+    """Инициализировать БД и проиндексировать файлы."""
+    from src.database import FileDatabase
+    db = FileDatabase(DB_PATH)
+    db.connect()
+    files_added = db.index_files(DOCS_DIR)
+    print(f"📊 Проиндексировано файлов: {files_added}")
+    return db
+
+
+def reindex_database():
+    """Переиндексировать БД после загрузки/удаления файлов."""
+    from src.database import FileDatabase
+    db = FileDatabase(DB_PATH)
+    db.connect()
+    files_added = db.index_files(DOCS_DIR)
+    print(f"🔄 БД переиндексирована: {files_added} файлов")
+    return db
+
+
+# ============================================================
+# ХЕШ-ИНДЕКС ФАЙЛОВ (для поиска дубликатов)
+# ============================================================
+class FileHashIndex:
+    """Хеш-индекс для быстрого поиска файлов и дубликатов."""
+    
+    def __init__(self):
+        self._ext_index = defaultdict(list)
+        self._name_index = defaultdict(list)
+        self._content_hash_index = defaultdict(list)
+    
+    def add_file(self, path: str, content: bytes = None):
+        filename = os.path.basename(path)
+        name_no_ext, ext = os.path.splitext(filename)
+        ext_clean = ext.lstrip('.').lower()
+        
+        self._ext_index[ext_clean].append(path)
+        self._name_index[name_no_ext.lower()].append(path)
+        
+        if content is not None:
+            content_hash = hashlib.md5(content).hexdigest()
+            self._content_hash_index[content_hash].append(path)
+    
+    def find_by_extension(self, ext: str) -> list:
+        return self._ext_index.get(ext.lower().lstrip('.'), [])
+    
+    def find_by_name(self, name: str) -> list:
+        return self._name_index.get(name.lower(), [])
+    
+    def find_duplicates(self, path: str, content: bytes) -> list:
+        content_hash = hashlib.md5(content).hexdigest()
+        return [p for p in self._content_hash_index.get(content_hash, []) if p != path]
+
+
+@st.cache_data(ttl=3600)
+def build_file_index(docs_dir=DOCS_DIR) -> FileHashIndex:
+    """Построить хеш-индекс всех файлов в архиве."""
+    index = FileHashIndex()
+    
+    if not os.path.exists(docs_dir):
+        return index
+    
+    for root, dirs, files in os.walk(docs_dir):
+        for f in files:
+            path = os.path.join(root, f)
+            try:
+                with open(path, 'rb') as file:
+                    content = file.read(1024)
+                index.add_file(path, content)
+            except (IOError, OSError):
+                index.add_file(path)
+    
+    return index
+
+
+def find_duplicate_files(docs_dir=DOCS_DIR) -> list:
+    """Найти дубликаты файлов в архиве через хеширование содержимого."""
+    index = build_file_index(docs_dir)
+    duplicates = []
+    
+    for ext, paths in index._ext_index.items():
+        for path in paths:
+            try:
+                with open(path, 'rb') as f:
+                    content = f.read()
+                dups = index.find_duplicates(path, content)
+                if dups:
+                    duplicates.append({
+                        'file': path,
+                        'duplicates': dups,
+                        'hash': hashlib.md5(content).hexdigest()
+                    })
+            except (IOError, OSError):
+                continue
+    
+    return duplicates
+
+
+# ============================================================
+# ПОИСК ПО КЛЮЧЕВОМУ СЛОВУ
+# ============================================================
+def search_by_keyword(keyword, docs_dir=DOCS_DIR, file_index=None):
     if not os.path.exists(docs_dir):
         return []
 
@@ -125,6 +228,17 @@ def search_by_keyword(keyword, docs_dir=DOCS_DIR):
     if len(keyword) < 2:
         return []
 
+    # Если есть хеш-индекс — используем его для быстрого поиска
+    if file_index is not None:
+        exact_matches = file_index.find_by_name(keyword)
+        if exact_matches:
+            return exact_matches
+        
+        ext_matches = file_index.find_by_extension(keyword)
+        if ext_matches:
+            return ext_matches
+
+    # Fallback: обычный поиск по подстроке
     variants = get_word_variants(keyword)
     matched = []
 
@@ -143,6 +257,7 @@ def search_by_keyword(keyword, docs_dir=DOCS_DIR):
 
 
 def get_all_files_recursive(docs_dir=DOCS_DIR):
+    """Получить все файлы (fallback, если БД недоступна)."""
     if not os.path.exists(docs_dir):
         return []
     result = []
@@ -151,43 +266,56 @@ def get_all_files_recursive(docs_dir=DOCS_DIR):
             rel_path = os.path.relpath(os.path.join(root, f), docs_dir)
             result.append(rel_path)
     return result
+
+
 # ============================================================
-# АНАЛИЗ ЗАПРОСА ИИ (парсер ключевых слов)
+# АНАЛИЗ ЗАПРОСА ИИ (парсер ключевых слов + расширение)
 # ============================================================
 def analyze_query_with_ai(query, files_list, llm=call_gigachat):
     files_str = "\n".join(["- " + f for f in files_list]) if files_list else "(архив пуст)"
 
-    system_prompt = """Ты — парсер поисковых запросов. Верни СТРОГО JSON-массив из 1-3 ключевых слов для поиска.
+    system_prompt = """Ты — парсер поисковых запросов. Верни СТРОГО JSON-объект:
+{
+  "keywords": ["слово1", "слово2"],
+  "extension": "pdf"
+}
 
 ПРАВИЛА:
-1. Отбрось служебные слова (привет, найди, покажи, мне, я, хочу, есть, какие, все, и, а, но, в, на, по).
-2. Оставь только слова из запроса пользователя в единственном числе.
-3. ЕСЛИ ЗАПРОС НА АНГЛИЙСКОМ — ПЕРЕВЕДИ КЛЮЧЕВЫЕ СЛОВА НА РУССКИЙ.
-4. ЕСЛИ ПОЛЬЗОВАТЕЛЬ ПРОСИТ ПОКАЗАТЬ ВСЁ ("какие файлы есть", "покажи все"), верни ["все"].
-5. МАКСИМУМ 3 фразы. НЕ выдумывай синонимы.
+1. keywords — 1-3 ключевых слова для поиска (без расширений).
+2. extension — расширение файла, если оно явно упоминается (pdf, docx, txt, pptx, xlsx).
+3. Если расширения нет — верни null.
+4. Отбрось служебные слова (привет, найди, покажи, мне, я, хочу, есть, какие, все, и, а, но, в, на, по).
+5. ЕСЛИ ЗАПРОС НА АНГЛИЙСКОМ — ПЕРЕВЕДИ КЛЮЧЕВЫЕ СЛОВА НА РУССКИЙ.
 6. Только JSON, без лишнего текста.
 
 ПРИМЕРЫ:
-"найди презентации" → ["презентация", "pptx"]
-"отчет по продажам" → ["отчет", "продажа"]
-"какие файлы есть на сервере?" → ["все"]
-"find reports" → ["отчет"]"""
+"найди презентации" → {"keywords": ["презентация"], "extension": "pptx"}
+"отчет по продажам" → {"keywords": ["отчет", "продажа"], "extension": null}
+"все pdf файлы" → {"keywords": [], "extension": "pdf"}
+"find reports" → {"keywords": ["отчет"], "extension": null}"""
 
-    user_prompt = "Запрос: '" + query + "'\n\nФайлы в архиве:\n" + files_str + "\n\nВерни JSON (1-3 фразы):"
+    user_prompt = "Запрос: '" + query + "'\n\nФайлы в архиве:\n" + files_str + "\n\nВерни JSON:"
 
     try:
         response_text = llm(system_prompt, user_prompt, temperature=0.2)
 
-        json_match = re.search(r'\[.*?\]', response_text, re.DOTALL)
+        json_match = re.search(r'\{.*?\}', response_text, re.DOTALL)
         if json_match:
-            keywords = json.loads(json_match.group(0))
-            if isinstance(keywords, list) and len(keywords) > 0:
-                cleaned = [
-                    normalize_text(k) for k in keywords
-                    if isinstance(k, str) and len(normalize_text(k)) >= 2
-                ][:3]
-                if cleaned:
-                    return cleaned
+            result = json.loads(json_match.group(0))
+            keywords = result.get('keywords', [])
+            extension = result.get('extension')
+            
+            # Возвращаем ключевые слова + расширение как последний элемент
+            cleaned_keywords = [
+                normalize_text(k) for k in keywords
+                if isinstance(k, str) and len(normalize_text(k)) >= 2
+            ][:3]
+            
+            if extension and isinstance(extension, str):
+                cleaned_keywords.append(normalize_text(extension))
+            
+            if cleaned_keywords:
+                return cleaned_keywords
     except Exception as e:
         print("⚠️ Ошибка парсинга JSON: " + str(e))
 
@@ -200,13 +328,10 @@ def analyze_query_with_ai(query, files_list, llm=call_gigachat):
 
 
 # ============================================================
-# ДЕТЕРМИНИРОВАННЫЙ ФИЛЬТР (regex, без ИИ) — ИЗ ТВОЕГО КОДА + УЛУЧШЕНИЯ
+# ДЕТЕРМИНИРОВАННЫЙ ФИЛЬТР (regex, без ИИ)
 # ============================================================
 def filter_files_deterministic(query, files_list):
-    """
-    Точный фильтр через регулярные выражения. Возвращает список файлов или None,
-    если не понял запрос (тогда используем ИИ-фильтр).
-    """
+    """Точный фильтр через регулярные выражения."""
     q = normalize_text(query)
     matched = []
 
@@ -217,7 +342,6 @@ def filter_files_deterministic(query, files_list):
         "девятая": 8, "9": 8, "десятая": 9, "10": 9
     }
 
-    # Паттерны
     pos_match = re.search(
         r'(первая|вторая|третья|четвертая|пятая|шестая|седьмая|восьмая|девятая|десятая|\d+)\s+буква\s+([a-zа-яё0-9])', q)
     start_match = re.search(r'начинает(?:ся|ся)\s+на\s+([a-zа-яё0-9]+)', q)
@@ -228,7 +352,6 @@ def filter_files_deterministic(query, files_list):
     not_contains_letter_match = re.search(r'не\s+содержит\s+букву?\s+([a-zа-яё])', q)
     contains_letter_match = re.search(r'содержит\s+букву?\s+([a-zа-яё])', q)
 
-    # Если ни один паттерн не сработал — возвращаем None (используем ИИ)
     if not any([pos_match, start_match, end_match, last_match, longer_match,
                 shorter_match, not_contains_letter_match, contains_letter_match,
                 "с цифр" in q, "без цифр" in q]):
@@ -278,13 +401,13 @@ def filter_files_deterministic(query, files_list):
                 matched.append(f)
 
     return matched
+
+
 # ============================================================
 # ИИ-ФИЛЬТР (FALLBACK для сложных критериев)
 # ============================================================
 def filter_files_with_ai(query, files_list, llm=call_gigachat):
-    """
-    ИИ-фильтр как fallback. Используется только если детерминированный не понял запрос.
-    """
+    """ИИ-фильтр как fallback."""
     if not files_list:
         return []
 
@@ -352,16 +475,12 @@ def is_complex_query(query):
 
 
 # ============================================================
-# ПРОВЕРКА ОБЩЕГО ЗАПРОСА (ТОЧНАЯ, БЕЗ ЛОЖНЫХ СРАБАТЫВАНИЙ)
+# ПРОВЕРКА ОБЩЕГО ЗАПРОСА
 # ============================================================
 def check_is_general_request(query):
-    """
-    Проверяет, является ли запрос общим ("покажи все файлы").
-    Важно: "все файлы про отчет" НЕ должен считаться общим.
-    """
+    """Проверяет, является ли запрос общим ("покажи все файлы")."""
     q = re.sub(r'[^\w\sа-яё]', '', normalize_text(query)).strip()
 
-    # Точные фразы
     exact_general = [
         "покажи все", "показать все", "выведи все", "список файлов",
         "какие файлы есть", "что есть в архиве", "все файлы",
@@ -369,13 +488,10 @@ def check_is_general_request(query):
         "какие файлы", "файлы есть", "какие файлы есть на сервере"
     ]
 
-    # Если запрос короткий и содержит только общие слова
     if q in ["все", "список", "файлы", "покажи все файлы", "выведи все файлы", "покажи все", "список файлов"]:
         return True
 
-    # Проверяем точные фразы
     if any(phrase in q for phrase in exact_general):
-        # Исключаем случаи типа "все файлы про отчет" или "покажи все отчеты"
         stop_after_general = {"файл", "файлы", "документ", "документы", "архив"}
         words_after = q.split()
         found_general = False
@@ -389,16 +505,21 @@ def check_is_general_request(query):
                 break
         if found_general:
             return False
-        # Если слов-маркеров ("файлы", "архив") не было, но совпала точная фраза (например, "покажи все")
         if q in exact_general:
             return True
 
     return False
+
+
 # ============================================================
-# УМНЫЙ ПОИСК (ГИБРИД: детерминированный + ИИ-fallback)
+# УМНЫЙ ПОИСК (с БД и хеш-индексом)
 # ============================================================
-def smart_search(query, docs_dir=DOCS_DIR, llm=call_gigachat):
-    files_list = get_all_files_recursive(docs_dir)
+def smart_search(query, db=None, docs_dir=DOCS_DIR, llm=call_gigachat):
+    # Получаем список файлов из БД (если доступна) или fallback
+    if db is not None:
+        files_list = [f['path'] for f in db.get_all_files()]
+    else:
+        files_list = get_all_files_recursive(docs_dir)
 
     if not files_list:
         return [], [], "Архив пуст"
@@ -414,7 +535,6 @@ def smart_search(query, docs_dir=DOCS_DIR, llm=call_gigachat):
     if is_complex_query(query):
         debug_info.append("🧠 Сложный критерий — пробуем точный фильтр")
 
-        # сначала детерминированный (быстро и точно)
         filtered = filter_files_deterministic(query, files_list)
 
         if filtered is not None:
@@ -434,20 +554,58 @@ def smart_search(query, docs_dir=DOCS_DIR, llm=call_gigachat):
     search_phrases = analyze_query_with_ai(query, files_list, llm=llm)
     debug_info.append("🤖 ИИ предложил фразы: " + ", ".join(search_phrases))
 
-    all_found = []
+    # Разделяем ключевые слова и расширение
+    keywords = []
+    extension = None
+    
     for phrase in search_phrases:
-        variants = get_word_variants(phrase)
-        debug_info.append("🔍 '" + phrase + "' → варианты: " + ", ".join(variants))
-
-        found = search_by_keyword(phrase, docs_dir)
-        if found:
-            debug_info.append("   ✅ Найдено: " + ", ".join(found))
+        if phrase in KNOWN_EXTENSIONS:
+            extension = phrase
         else:
-            debug_info.append("   ❌ Не найдено")
+            keywords.append(phrase)
+    
+    debug_info.append(f"🔑 Ключевые слова: {keywords}")
+    if extension:
+        debug_info.append(f"📎 Расширение: {extension}")
 
-        for f in found:
-            if f not in all_found:
-                all_found.append(f)
+    all_found = []
+    
+    # Поиск через БД (если доступна)
+    if db is not None and keywords:
+        try:
+            results = db.search_by_keywords(keywords, extension=extension)
+            all_found = [r['path'] for r in results]
+            debug_info.append(f"✅ БД нашла: {len(all_found)} файлов")
+        except Exception as e:
+            debug_info.append(f"⚠️ Ошибка БД: {e}")
+            # Fallback на обычный поиск
+            all_found = []
+    
+    # Fallback: обычный поиск по ключевым словам
+    if not all_found and keywords:
+        file_index = build_file_index(docs_dir)
+        for phrase in keywords:
+            variants = get_word_variants(phrase)
+            debug_info.append("🔍 '" + phrase + "' → варианты: " + ", ".join(variants))
+
+            found = search_by_keyword(phrase, docs_dir, file_index=file_index)
+            if found:
+                debug_info.append("   ✅ Найдено: " + ", ".join(found))
+            else:
+                debug_info.append("   ❌ Не найдено")
+
+            for f in found:
+                if f not in all_found:
+                    all_found.append(f)
+    
+    # Поиск только по расширению
+    if not all_found and extension and db is not None:
+        try:
+            results = db.search_by_extension(extension)
+            all_found = [r['path'] for r in results]
+            debug_info.append(f"📎 БД нашла по расширению: {len(all_found)} файлов")
+        except Exception as e:
+            debug_info.append(f"⚠️ Ошибка БД: {e}")
 
     # 4. Fallback-поиск
     if not all_found:
@@ -457,11 +615,12 @@ def smart_search(query, docs_dir=DOCS_DIR, llm=call_gigachat):
         query_clean = re.sub(r'[^\w\s\-_а-яё]', ' ', normalize_text(query))
         fallback_words = [w for w in query_clean.split() if len(w) >= 2 and w not in stop_words]
 
+        file_index = build_file_index(docs_dir)
         for word in fallback_words:
             variants = get_word_variants(word)
             debug_info.append("  Fallback: '" + word + "' → варианты: " + ", ".join(variants))
 
-            found = search_by_keyword(word, docs_dir)
+            found = search_by_keyword(word, docs_dir, file_index=file_index)
             if found:
                 debug_info.append("   ✅ Найдено: " + ", ".join(found))
 
@@ -513,6 +672,8 @@ def generate_final_answer(query, search_phrases, found_files, llm=call_gigachat)
         user_prompt = "Пользователь спросил: '" + query + "'\n\nНичего не нашёл. Вежливо скажи об этом."
 
     return llm(system_prompt, user_prompt, temperature=0.5)
+
+
 # ============================================================
 # РАСПАКОВКА АРХИВОВ
 # ============================================================
@@ -596,6 +757,8 @@ def render_download_buttons(files, prefix=""):
                     file_name=os.path.basename(filename),
                     key=key
                 )
+
+
 # ============================================================
 # MAIN
 # ============================================================
@@ -611,6 +774,14 @@ def main():
 
     if not os.path.exists(DOCS_DIR):
         os.makedirs(DOCS_DIR)
+
+    # Инициализация БД при запуске
+    try:
+        db = get_database()
+        st.sidebar.success("✅ База данных инициализирована")
+    except Exception as e:
+        st.sidebar.warning(f"⚠️ БД недоступна: {e}. Используем fallback.")
+        db = None
 
     # --- АДМИН-ПАНЕЛЬ ---
     st.sidebar.markdown("---")
@@ -646,6 +817,8 @@ def main():
             accept_multiple_files=True
         )
 
+        files_changed = False
+
         if uploaded_files:
             for uploaded_file in uploaded_files:
                 filename = uploaded_file.name
@@ -662,23 +835,50 @@ def main():
                     extracted = extract_archive(temp_path, DOCS_DIR)
                     if extracted > 0:
                         st.sidebar.success("✅ Распакован " + filename + " (" + str(extracted) + " файлов)")
+                        files_changed = True
                     else:
                         st.sidebar.warning("⚠️ " + filename + " не удалось распаковать")
                 else:
                     size_str = str(len(file_bytes)) + " байт" if len(file_bytes) > 0 else "пустой"
                     st.sidebar.success("✅ " + filename + " (" + size_str + ")")
+                    files_changed = True
+
+        # Переиндексация БД если файлы изменились
+        if files_changed and db is not None:
+            db = reindex_database()
+            st.sidebar.info("🔄 База данных обновлена")
 
         # Список файлов в архиве
-        all_files_recursive = get_all_files_recursive()
+        if db is not None:
+            all_files_recursive = [f['path'] for f in db.get_all_files()]
+        else:
+            all_files_recursive = get_all_files_recursive()
+
         if all_files_recursive:
             st.sidebar.markdown("**📁 В архиве (" + str(len(all_files_recursive)) + " файлов):**")
-            for fname in all_files_recursive:
+            for fname in all_files_recursive[:20]:  # Показываем первые 20
                 full_path = os.path.join(DOCS_DIR, fname)
-                fsize = os.path.getsize(full_path)
+                fsize = os.path.getsize(full_path) if os.path.exists(full_path) else 0
                 size_str = str(fsize) + " байт" if fsize > 0 else "пустой"
                 st.sidebar.text("  • " + fname + " (" + size_str + ")")
+            if len(all_files_recursive) > 20:
+                st.sidebar.text(f"  ... и ещё {len(all_files_recursive) - 20} файлов")
         else:
             st.sidebar.warning("Архив пуст")
+
+        # Кнопка поиска дубликатов
+        if st.sidebar.button("🔍 Найти дубликаты"):
+            with st.spinner("Анализирую файлы..."):
+                dups = find_duplicate_files()
+            if dups:
+                st.sidebar.warning(f"Найдено {len(dups)} групп дубликатов")
+                for dup in dups[:5]:
+                    st.sidebar.text(f"  Файл: {dup['file']}")
+                    st.sidebar.text(f"  Хеш: {dup['hash'][:8]}...")
+                    for d in dup['duplicates']:
+                        st.sidebar.text(f"    → {d}")
+            else:
+                st.sidebar.success("Дубликатов не найдено")
 
         if st.sidebar.button("🗑️ Очистить архив"):
             for root, dirs, files in os.walk(DOCS_DIR, topdown=False):
@@ -690,6 +890,11 @@ def main():
                     except:
                         pass
             st.sidebar.success("Архив очищен!")
+            
+            # Переиндексация БД после очистки
+            if db is not None:
+                db = reindex_database()
+            
             st.rerun()
 
     st.sidebar.markdown("---")
@@ -710,7 +915,7 @@ def main():
         with st.chat_message("assistant"):
             try:
                 with st.spinner("🔍 Анализирую запрос и ищу файлы..."):
-                    search_phrases, found_files, debug_text = smart_search(q)
+                    search_phrases, found_files, debug_text = smart_search(q, db=db)
                     answer_text = generate_final_answer(q, search_phrases, found_files)
 
                 st.markdown(answer_text)
@@ -718,7 +923,7 @@ def main():
                 with st.expander("🔧 Отладка (как работал поиск)"):
                     st.code(debug_text, language="text")
                     st.markdown("**Все файлы в архиве:**")
-                    st.markdown("\n".join(["- " + f for f in get_all_files_recursive()]))
+                    st.markdown("\n".join(["- " + f for f in all_files_recursive[:50]]))
 
                 if found_files:
                     st.markdown("---")
@@ -734,4 +939,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
